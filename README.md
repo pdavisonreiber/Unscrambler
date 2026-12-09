@@ -179,9 +179,9 @@ Then, once:
    journalctl -u unscrambler -f
    ```
 
-To update, `git pull && sudo deploy/install.sh`, or from a development machine
-after pushing: `deploy/deploy.sh [HOST] [CHECKOUT]` (defaults: banoffeepi,
-`~/Unscrambler`). The key, certificate and config are never overwritten.
+To update, run `git pull && sudo deploy/install.sh` in the checkout, or from
+another machine: `ssh -t banoffeepi 'cd Unscrambler && git pull && sudo
+deploy/install.sh'`. The key, certificate and config are never overwritten.
 
 The certificate lasts two years. To replace it, move the old key and
 certificate aside, re-run `install.sh` to generate new ones, upload the new
