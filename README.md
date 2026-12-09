@@ -145,7 +145,7 @@ On any Debian-based machine (Raspberry Pi OS included):
 ```bash
 git clone https://github.com/pdavisonreiber/Unscrambler.git
 cd Unscrambler
-sudo deploy/install.sh
+sudo ./install.sh
 ```
 
 This installs Tesseract and the package (into a root-owned venv at
@@ -182,9 +182,9 @@ Then, once:
    journalctl -u unscrambler -f
    ```
 
-To update, run `git pull && sudo deploy/install.sh` in the checkout, or from
+To update, run `git pull && sudo ./install.sh` in the checkout, or from
 another machine: `ssh -t banoffeepi 'cd Unscrambler && git pull && sudo
-deploy/install.sh'`. The key, certificate and config are never overwritten.
+./install.sh'`. The key, certificate and config are never overwritten.
 
 The certificate lasts two years. To replace it, move the old key and
 certificate aside, re-run `install.sh` to generate new ones, upload the new

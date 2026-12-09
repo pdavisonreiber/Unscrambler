@@ -5,9 +5,9 @@
 #
 #   git clone https://github.com/pdavisonreiber/Unscrambler.git
 #   cd Unscrambler
-#   sudo deploy/install.sh
+#   sudo ./install.sh
 #
-# To update: git pull && sudo deploy/install.sh
+# To update: git pull && sudo ./install.sh
 #
 # Result:
 #   /opt/unscrambler/venv            the package, root-owned (pip copies it out
@@ -23,7 +23,7 @@
 # The key, certificate and config are never overwritten.
 set -euo pipefail
 
-SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=/opt/unscrambler
 VENV=$PREFIX/venv
 CONF=/etc/unscrambler
