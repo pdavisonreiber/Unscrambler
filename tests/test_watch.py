@@ -381,3 +381,39 @@ def test_email_failure_does_not_undo_the_work(setup, tmp_path, monkeypatch):
     assert watcher.poll(NOW) == 1
     assert watcher.poll(NOW) == 0
     assert "mock_output.pdf" in graph.files_under("Unscrambler/rearrange")
+
+
+# --- single booklets -----------------------------------------------------
+
+
+@pytest.mark.parametrize("sheets", [2, 6])
+def test_single_booklet_is_put_in_order(setup, tmp_path, sheets):
+    graph, watcher = setup
+    path = tmp_path / "one.pdf"
+    _pdf(str(path), ["q"] * sheets, 1)  # one copy: nothing repeats
+    graph.drop("Unscrambler/booklet/one.pdf", path.read_bytes())
+    assert watcher.poll(NOW) == 1
+    output = graph.items["Unscrambler/booklet/one_output.pdf"][1]
+    assert pymupdf.open(stream=output).page_count == sheets * 2  # each sheet has two halves
+    body = graph.mail[-1][3]
+    assert graph.mail[-1][2] == "Unscrambled: one.pdf"
+    assert f"single booklet (all {sheets} scanned pages)" in body
+
+
+def test_class_set_of_booklets_is_not_treated_as_one(setup, tmp_path):
+    graph, watcher = setup
+    graph.drop("Unscrambler/booklet/set.pdf", _scan(tmp_path, pages=4, copies=3))
+    watcher.poll(NOW)
+    body = graph.mail[-1][3]
+    assert "4 scanned pages per booklet" in body
+    assert "single booklet" not in body
+
+
+def test_single_copy_still_fails_outside_booklet_mode(setup, tmp_path):
+    graph, watcher = setup
+    path = tmp_path / "one.pdf"
+    _pdf(str(path), ["q"] * 6, 1)
+    graph.drop("Unscrambler/rearrange/one.pdf", path.read_bytes())
+    watcher.poll(NOW)
+    assert graph.mail[-1][2] == "Couldn't unscramble: one.pdf"
+    assert graph.files_under("Unscrambler/rearrange") == ["one.pdf"]

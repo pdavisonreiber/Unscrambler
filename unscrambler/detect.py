@@ -70,6 +70,10 @@ class DetectionError(ValueError):
     """Raised when the pages per document cannot be determined confidently."""
 
 
+class NoRepeatError(DetectionError):
+    """Raised when nothing in the scan repeats at all, as with a single copy."""
+
+
 @dataclass
 class Detection:
     pages_per_document: int
@@ -301,7 +305,7 @@ def detect_from_words(pages: list[frozenset[str]]) -> Detection:
     """Detect the period of a stack of pages, given each page's set of words."""
     n = len(pages)
     if n < 4:
-        raise DetectionError(
+        raise NoRepeatError(
             f"Can't detect pages per document: {n} page(s) is too few to find a "
             "repeating pattern. Give the number explicitly."
         )
@@ -377,7 +381,7 @@ def detect_from_words(pages: list[frozenset[str]]) -> Detection:
             detail += "the pattern isn't consistent enough to be sure"
         raise DetectionError(f"{detail}. Check the scan, or give the number explicitly.")
 
-    raise DetectionError(
+    raise NoRepeatError(
         "Couldn't find a repeating page pattern in the scan. "
         "Give the number of pages per document explicitly."
     )

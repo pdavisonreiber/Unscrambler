@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .core import unscramble
-from .detect import detect_pages_per_document
+from .detect import NoRepeatError, detect_pages_per_document
 
 try:
     import tomllib
@@ -240,11 +240,17 @@ class Watcher:
             self.graph.download(item.id, path, self.max_bytes)  # Graph errors: retry later
 
             try:
-                _check_pdf(path)
-                detection = detect_pages_per_document(path)
-                written = unscramble(
-                    path, detection.pages_per_document, booklet, split, rearrange, False, False
-                )
+                page_count = _check_pdf(path)
+                single = False
+                try:
+                    detection = detect_pages_per_document(path)
+                    pages, confidence = detection.pages_per_document, detection.confidence
+                except NoRepeatError:
+                    if not booklet:
+                        raise
+                    # Nothing repeats: most likely one booklet on its own.
+                    pages, confidence, single = page_count, "single", True
+                written = unscramble(path, pages, booklet, split, rearrange, False, False)
             except (ValueError, RuntimeError) as exc:
                 reason = str(exc).replace(path, item.name).replace(workdir + os.sep, "")
                 log.info("Could not unscramble %s/%s: %s", mode, item.name, reason)
@@ -266,19 +272,18 @@ class Watcher:
                 self.graph.upload(folder.id, os.path.relpath(out, workdir), out) for out in written
             ]
 
-        self.state.record(item, mode, "done", f"{detection.pages_per_document} pages")
+        self.state.record(item, mode, "done", f"{pages} pages")
         log.info(
             "Done %s/%s: %d pages per document (%s confidence), %d file%s, %.0fs",
             mode,
             item.name,
-            detection.pages_per_document,
-            detection.confidence,
+            pages,
+            confidence,
             len(written),
             "" if len(written) == 1 else "s",
             time.monotonic() - started,
         )
 
-        pages = detection.pages_per_document
         if split:
             outputs = self.graph.child(folder.id, stem)
             link = outputs.web_url if outputs else folder.web_url
@@ -286,10 +291,21 @@ class Watcher:
             link_text = f"Open the {stem} folder"
         else:
             link = uploaded[0].web_url or folder.web_url
-            what = f"{'put in order' if booklet else 'rearranged'} ({pages} pages per document)"
+            if single:
+                what = "put in order"
+            elif booklet:
+                what = f"put in order ({pages} scanned pages per booklet)"
+            else:
+                what = f"rearranged ({pages} pages per document)"
             link_text = f"Open {uploaded[0].name}"
         body = f"<p>{_e(item.name)} has been {_e(what)}.</p>"
-        if detection.confidence == "low":
+        if single:
+            body += (
+                "<p>No pages repeated, so it was treated as a single booklet "
+                f"(all {pages} scanned pages). If it was a class set, please check the "
+                "scan and the output.</p>"
+            )
+        if confidence == "low":
             body += (
                 "<p><b>Please check the output:</b> the scan didn't repeat as clearly as "
                 f"usual, so {pages} pages per document is a best guess.</p>"
@@ -331,8 +347,8 @@ class Watcher:
             log.warning("Couldn't email %s about %s: %s", item.modified_by_email, item.name, exc)
 
 
-def _check_pdf(path: str) -> None:
-    """Raise a plain-language ValueError if ``path`` isn't a usable PDF."""
+def _check_pdf(path: str) -> int:
+    """The page count, or a plain-language ValueError if ``path`` isn't a usable PDF."""
     import pymupdf
 
     try:
@@ -344,6 +360,7 @@ def _check_pdf(path: str) -> None:
             raise ValueError("This PDF is password-protected.")
         if doc.page_count == 0:
             raise ValueError("This PDF has no pages.")
+        return doc.page_count
 
 
 def _e(text: str) -> str:

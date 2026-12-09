@@ -130,7 +130,8 @@ Outputs appear beside the scan, usually within a couple of minutes, and
 whoever uploaded it gets an email with a link to them. The page count is always
 detected; if a scan can't be unscrambled, the email gives the reason instead.
 Uploading a corrected scan under the same name processes it again and replaces
-the earlier outputs. Files are left alone until
+the earlier outputs. A scan in `booklet/` with no repeating pages is treated as
+a single booklet, and the email says so. Files are left alone until
 they have been unchanged for 30 seconds, so half-uploaded scans aren't read.
 
 It signs in to Microsoft Graph as an Entra app, with a certificate, and needs
