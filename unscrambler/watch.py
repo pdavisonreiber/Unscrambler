@@ -7,9 +7,10 @@ The folder has three subfolders, one per mode::
       rearrange/   -> scan_output.pdf beside the scan
       split/       -> scan/scan_1.pdf ... beside the scan
 
-The page count is always detected. If a scan can't be unscrambled, the reason
-is written to ``scan_error.txt`` beside it. Uploading a corrected scan under
-the same name processes it again and replaces the earlier outputs.
+The page count is always detected. Whoever uploaded the scan is emailed when
+it's done, with a link to the output, or with the reason it couldn't be
+unscrambled. Uploading a corrected scan under the same name processes it again
+and replaces the earlier outputs.
 
 Run ``unscrambler watch --check`` to test the configuration, and
 ``unscrambler watch`` (normally as a systemd service) to watch.
@@ -18,6 +19,7 @@ Run ``unscrambler watch --check`` to test the configuration, and
 from __future__ import annotations
 
 import argparse
+import html
 import logging
 import os
 import sqlite3
@@ -69,6 +71,7 @@ class Config:
     poll_seconds: int = 60
     settle_seconds: int = 30
     max_mb: int = 1024
+    notify_from: str | None = None  # mailbox to email uploaders from; None: don't
 
 
 def load_config(path: str) -> Config:
@@ -83,6 +86,7 @@ def load_config(path: str) -> Config:
     azure = data.get("azure", {})
     sharepoint = data.get("sharepoint", {})
     watch = data.get("watch", {})
+    notify = data.get("notify", {})
 
     authority = azure.get("authority")
     if not authority and azure.get("tenant_id"):
@@ -115,6 +119,7 @@ def load_config(path: str) -> Config:
         poll_seconds=int(watch.get("poll_seconds", 60)),
         settle_seconds=int(watch.get("settle_seconds", 30)),
         max_mb=int(watch.get("max_mb", 1024)),
+        notify_from=notify.get("from") or None,
     )
 
 
@@ -187,12 +192,21 @@ def _age_seconds(modified: str, now: datetime) -> float:
 
 
 class Watcher:
-    def __init__(self, graph, folders: dict, state: State, settle_seconds: int, max_mb: int):
+    def __init__(
+        self,
+        graph,
+        folders: dict,
+        state: State,
+        settle_seconds: int,
+        max_mb: int,
+        notify_from: str | None = None,
+    ):
         self.graph = graph
         self.folders = folders  # mode -> folder Item
         self.state = state
         self.settle_seconds = settle_seconds
         self.max_bytes = max_mb * 1024 * 1024
+        self.notify_from = notify_from
 
     def is_scan(self, item) -> bool:
         return (
@@ -219,28 +233,27 @@ class Watcher:
     def process(self, mode: str, folder, item) -> None:
         stem = item.name[:-4]
         booklet, split, rearrange = MODES[mode]
-        log.info("Processing %s/%s", mode, item.name)
+        log.info("Processing %s/%s from %s", mode, item.name, item.modified_by_name or "unknown")
         started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="unscrambler-") as workdir:
             path = os.path.join(workdir, item.name)
             self.graph.download(item.id, path, self.max_bytes)  # Graph errors: retry later
 
             try:
+                _check_pdf(path)
                 detection = detect_pages_per_document(path)
                 written = unscramble(
                     path, detection.pages_per_document, booklet, split, rearrange, False, False
                 )
             except (ValueError, RuntimeError) as exc:
-                log.info("Could not unscramble %s/%s: %s", mode, item.name, exc)
-                self._fail(folder, item, mode, f"{exc}\n\n{RETRY_HINT}\n")
+                reason = str(exc).replace(path, item.name).replace(workdir + os.sep, "")
+                log.info("Could not unscramble %s/%s: %s", mode, item.name, reason)
+                self._fail(folder, item, mode, reason)
                 return
             except Exception:
                 log.exception("Unexpected error on %s/%s", mode, item.name)
                 self._fail(
-                    folder,
-                    item,
-                    mode,
-                    f"Unscrambler hit an unexpected error with this scan.\n\n{RETRY_HINT}\n",
+                    folder, item, mode, "Unscrambler hit an unexpected error with this scan."
                 )
                 return
 
@@ -249,10 +262,10 @@ class Watcher:
                 old = self.graph.child(folder.id, stem)
                 if old and not old.is_file and old.created_by_app == self.graph.client_id:
                     self.graph.delete(old.id)
-            for out in written:
-                self.graph.upload(folder.id, os.path.relpath(out, workdir), out)
+            uploaded = [
+                self.graph.upload(folder.id, os.path.relpath(out, workdir), out) for out in written
+            ]
 
-        self._remove_error_file(folder, stem)
         self.state.record(item, mode, "done", f"{detection.pages_per_document} pages")
         log.info(
             "Done %s/%s: %d pages per document (%s confidence), %d file%s, %.0fs",
@@ -265,14 +278,76 @@ class Watcher:
             time.monotonic() - started,
         )
 
-    def _fail(self, folder, item, mode: str, message: str) -> None:
-        self.graph.upload_text(folder.id, f"{item.name[:-4]}_error.txt", message)
-        self.state.record(item, mode, "error", message.splitlines()[0])
+        pages = detection.pages_per_document
+        if split:
+            outputs = self.graph.child(folder.id, stem)
+            link = outputs.web_url if outputs else folder.web_url
+            what = f"split into {len(written)} files of {pages} pages each"
+            link_text = f"Open the {stem} folder"
+        else:
+            link = uploaded[0].web_url or folder.web_url
+            what = f"{'put in order' if booklet else 'rearranged'} ({pages} pages per document)"
+            link_text = f"Open {uploaded[0].name}"
+        body = f"<p>{_e(item.name)} has been {_e(what)}.</p>"
+        if detection.confidence == "low":
+            body += (
+                "<p><b>Please check the output:</b> the scan didn't repeat as clearly as "
+                f"usual, so {pages} pages per document is a best guess.</p>"
+            )
+        body += f'<p><a href="{_e(link)}">{_e(link_text)}</a></p>'
+        self._notify(item, f"Unscrambled: {item.name}", body)
 
-    def _remove_error_file(self, folder, stem: str) -> None:
-        old = self.graph.child(folder.id, f"{stem}_error.txt")
-        if old and old.created_by_app == self.graph.client_id:
-            self.graph.delete(old.id)
+    def _fail(self, folder, item, mode: str, reason: str) -> None:
+        self.state.record(item, mode, "error", reason)
+        body = (
+            f"<p>Unscrambler couldn't process {_e(item.name)} in {_e(mode)}/:</p>"
+            f"<blockquote>{_e(reason)}</blockquote>"
+            f"<p>{_e(RETRY_HINT)}</p>"
+            f'<p><a href="{_e(folder.web_url)}">Open the {_e(mode)} folder</a></p>'
+        )
+        self._notify(item, f"Couldn't unscramble: {item.name}", body)
+
+    def _notify(self, item, subject: str, body: str) -> None:
+        """Email whoever uploaded this version of the scan, if emailing is on.
+
+        The email is the only place a failure is reported, so when one can't
+        be sent the journal says so.
+        """
+        if not self.notify_from:
+            return
+        if not item.modified_by_email:
+            log.warning("No email address for whoever uploaded %s; not emailing", item.name)
+            return
+        from .graph import GraphError
+
+        html_body = (
+            f'<div style="font-family: sans-serif">{body}'
+            '<p style="color: #777; font-size: smaller">Sent automatically by Unscrambler.</p>'
+            "</div>"
+        )
+        try:
+            self.graph.send_mail(self.notify_from, item.modified_by_email, subject, html_body)
+        except GraphError as exc:  # don't redo the work just because the email failed
+            log.warning("Couldn't email %s about %s: %s", item.modified_by_email, item.name, exc)
+
+
+def _check_pdf(path: str) -> None:
+    """Raise a plain-language ValueError if ``path`` isn't a usable PDF."""
+    import pymupdf
+
+    try:
+        doc = pymupdf.open(path, filetype="pdf")
+    except Exception as exc:
+        raise ValueError("This file isn't a readable PDF.") from exc
+    with doc:
+        if doc.needs_pass:
+            raise ValueError("This PDF is password-protected.")
+        if doc.page_count == 0:
+            raise ValueError("This PDF has no pages.")
+
+
+def _e(text: str) -> str:
+    return html.escape(text, quote=True)
 
 
 def open_folders(graph, base: str) -> dict:
@@ -305,12 +380,23 @@ def check(config: Config) -> None:
         if item.is_file and item.name.lower().endswith(".pdf")
     )
     ok(f"{waiting} PDF(s) in the mode folders")
+    if config.notify_from:
+        ok(f"will email uploaders from {config.notify_from} (not tested: it would send mail)")
+    else:
+        ok("won't email uploaders ([notify] from isn't set)")
 
 
 def watch(config: Config, state_path: str, once: bool) -> None:
     graph = connect(config)
     folders = open_folders(graph, config.folder)
-    watcher = Watcher(graph, folders, State(state_path), config.settle_seconds, config.max_mb)
+    watcher = Watcher(
+        graph,
+        folders,
+        State(state_path),
+        config.settle_seconds,
+        config.max_mb,
+        config.notify_from,
+    )
     log.info("Watching %s/{%s} every %ds", config.folder, ",".join(MODES), config.poll_seconds)
     from .graph import GraphError
 

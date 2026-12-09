@@ -27,13 +27,25 @@ class FakeGraph:
         self.ids = itertools.count(1)
         self.items = {}  # path -> (Item, bytes | None)
         self.downloads = 0
+        self.mail = []  # (sender, to, subject, html)
 
-    def _add(self, path, data, by, modified=OLD, folder=False):
+    def _add(self, path, data, by, modified=OLD, folder=False, user=("", "")):
         old = self.items.get(path)
         item_id = old[0].id if old else f"id{next(self.ids)}"
         ctag = f"c{next(self.ids)}"
         name = path.rsplit("/", 1)[-1]
-        item = Item(item_id, name, len(data or b""), ctag, not folder, by, modified)
+        item = Item(
+            item_id,
+            name,
+            len(data or b""),
+            ctag,
+            not folder,
+            by,
+            modified,
+            web_url=f"https://sp.example/{path}",
+            modified_by_name=user[0],
+            modified_by_email=user[1],
+        )
         self.items[path] = (item, data)
         return item
 
@@ -41,8 +53,8 @@ class FakeGraph:
         return next(p for p, (i, _) in self.items.items() if i.id == item_id)
 
     # what a teacher does
-    def drop(self, path, data, modified=OLD):
-        return self._add(path, data, by=None, modified=modified)
+    def drop(self, path, data, modified=OLD, user=("A Teacher", "teacher@school.example")):
+        return self._add(path, data, by=None, modified=modified, user=user)
 
     def files_under(self, folder):
         return sorted(
@@ -80,10 +92,13 @@ class FakeGraph:
             if sub not in self.items:
                 self._add(sub, None, by=APP, folder=True)
         with open(local_path, "rb") as f:
-            self._add(f"{base}/{relpath}", f.read(), by=APP)
+            return self._add(f"{base}/{relpath}", f.read(), by=APP)
 
     def upload_text(self, folder_id, name, text):
-        self._add(f"{self._path(folder_id)}/{name}", text.encode(), by=APP)
+        return self._add(f"{self._path(folder_id)}/{name}", text.encode(), by=APP)
+
+    def send_mail(self, sender, to, subject, html):
+        self.mail.append((sender, to, subject, html))
 
     def delete(self, item_id):
         doomed = self._path(item_id)
@@ -96,7 +111,9 @@ def setup(tmp_path):
     graph = FakeGraph()
     folders = watch.open_folders(graph, "Unscrambler")
     state = watch.State(str(tmp_path / "state.db"))
-    watcher = watch.Watcher(graph, folders, state, settle_seconds=30, max_mb=10)
+    watcher = watch.Watcher(
+        graph, folders, state, settle_seconds=30, max_mb=10, notify_from="notifications@example"
+    )
     return graph, watcher
 
 
@@ -150,18 +167,21 @@ def test_ignores_non_pdfs_and_output_names(setup, tmp_path):
     assert watcher.poll(NOW) == 0
 
 
-def test_bad_scan_gets_error_file_then_recovers(setup, tmp_path):
+def test_bad_scan_is_reported_once_then_recovers(setup, tmp_path):
     graph, watcher = setup
     graph.drop("Unscrambler/split/exam.pdf", b"not a pdf")
     assert watcher.poll(NOW) == 1
-    error = graph.items["Unscrambler/split/exam_error.txt"][1].decode()
-    assert "upload it again" in error
+    assert graph.files_under("Unscrambler/split") == ["exam.pdf"]  # nothing written beside it
+    assert graph.mail[-1][2] == "Couldn't unscramble: exam.pdf"
+    assert "isn&#x27;t a readable PDF." in graph.mail[-1][3]
+    assert "unscrambler-" not in graph.mail[-1][3]  # no temporary paths
     assert watcher.poll(NOW) == 0  # not retried until the file changes
+    assert len(graph.mail) == 1
 
     graph.drop("Unscrambler/split/exam.pdf", _scan(tmp_path))  # same item, new cTag
     assert watcher.poll(NOW) == 1
-    assert "exam_error.txt" not in graph.files_under("Unscrambler/split")
     assert "exam/exam_1.pdf" in graph.files_under("Unscrambler/split")
+    assert graph.mail[-1][2] == "Unscrambled: exam.pdf"
 
 
 def test_new_version_replaces_old_split_outputs(setup, tmp_path):
@@ -299,3 +319,65 @@ def test_cli_dispatches_watch_subcommand(tmp_path):
     from unscrambler.cli import main
 
     assert main(["watch", "--config", str(tmp_path / "missing.toml"), "--check"]) == 78
+
+
+# --- emails --------------------------------------------------------------
+
+
+def test_split_emails_uploader_a_link_to_the_folder(setup, tmp_path):
+    graph, watcher = setup
+    graph.drop("Unscrambler/split/Year 9.pdf", _scan(tmp_path))
+    watcher.poll(NOW)
+    [(sender, to, subject, body)] = graph.mail
+    assert (sender, to, subject) == (
+        "notifications@example",
+        "teacher@school.example",
+        "Unscrambled: Year 9.pdf",
+    )
+    assert "split into 3 files of 4 pages each" in body
+    assert 'href="https://sp.example/Unscrambler/split/Year 9"' in body
+
+
+def test_rearrange_email_links_to_the_output_file(setup, tmp_path):
+    graph, watcher = setup
+    graph.drop("Unscrambler/rearrange/mock.pdf", _scan(tmp_path))
+    watcher.poll(NOW)
+    body = graph.mail[0][3]
+    assert 'href="https://sp.example/Unscrambler/rearrange/mock_output.pdf"' in body
+    assert "Open mock_output.pdf" in body
+
+
+def test_failure_email_gives_reason_and_folder_link(setup, tmp_path):
+    graph, watcher = setup
+    graph.drop("Unscrambler/split/<bad>.pdf", b"not a pdf")
+    watcher.poll(NOW)
+    [(_, _, subject, body)] = graph.mail
+    assert subject == "Couldn't unscramble: <bad>.pdf"
+    assert "&lt;bad&gt;.pdf" in body and "<bad>" not in body
+    assert "upload it again" in body
+    assert 'href="https://sp.example/Unscrambler/split"' in body
+
+
+def test_no_email_without_sender_or_uploader_address(setup, tmp_path):
+    graph, watcher = setup
+    graph.drop("Unscrambler/rearrange/anon.pdf", _scan(tmp_path), user=("", ""))
+    watcher.poll(NOW)
+    watcher.notify_from = None
+    graph.drop("Unscrambler/rearrange/quiet.pdf", _scan(tmp_path, seed=1))
+    watcher.poll(NOW)
+    assert graph.mail == []
+
+
+def test_email_failure_does_not_undo_the_work(setup, tmp_path, monkeypatch):
+    from unscrambler.graph import GraphError
+
+    graph, watcher = setup
+
+    def refuse(*args):
+        raise GraphError("HTTP 403: Access denied", 403)
+
+    monkeypatch.setattr(graph, "send_mail", refuse)
+    graph.drop("Unscrambler/rearrange/mock.pdf", _scan(tmp_path))
+    assert watcher.poll(NOW) == 1
+    assert watcher.poll(NOW) == 0
+    assert "mock_output.pdf" in graph.files_under("Unscrambler/rearrange")

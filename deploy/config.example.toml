@@ -25,3 +25,9 @@ library = "Documents"
 poll_seconds = 60    # how often to look for new scans
 settle_seconds = 30  # leave files alone until unchanged for this long
 max_mb = 1024        # refuse scans larger than this
+
+[notify]
+# Email whoever uploaded each scan when it's done (with a link to the output),
+# or with the reason it couldn't be unscrambled. Leave unset for no emails; the
+# app needs Mail.Send for this mailbox.
+# from = "notifications@example.org"

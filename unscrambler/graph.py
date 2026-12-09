@@ -22,7 +22,9 @@ import requests
 GRAPH = "https://graph.microsoft.com/v1.0"
 SIMPLE_UPLOAD_LIMIT = 4 * 1024 * 1024
 CHUNK = 320 * 1024 * 32  # 10 MiB; upload-session chunks must be multiples of 320 KiB
-ITEM_FIELDS = "id,name,size,eTag,cTag,file,folder,createdBy,lastModifiedDateTime"
+ITEM_FIELDS = (
+    "id,name,size,eTag,cTag,file,folder,webUrl,createdBy,lastModifiedBy,lastModifiedDateTime"
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,10 +54,14 @@ class Item:
     is_file: bool
     created_by_app: str | None
     modified: str  # ISO 8601, UTC
+    web_url: str = ""
+    modified_by_name: str = ""  # whoever uploaded this version
+    modified_by_email: str = ""
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Item:
         app = (data.get("createdBy") or {}).get("application") or {}
+        user = (data.get("lastModifiedBy") or {}).get("user") or {}
         return cls(
             id=data["id"],
             name=data["name"],
@@ -64,6 +70,9 @@ class Item:
             is_file="file" in data,
             created_by_app=app.get("id"),
             modified=data.get("lastModifiedDateTime", ""),
+            web_url=data.get("webUrl", ""),
+            modified_by_name=user.get("displayName", ""),
+            modified_by_email=user.get("email", ""),
         )
 
 
@@ -202,21 +211,21 @@ class Graph:
                     raise GraphError(f"file is larger than {max_bytes // 1024**2} MB")
                 f.write(chunk)
 
-    def upload(self, folder_id: str, relpath: str, local_path: str) -> None:
+    def upload(self, folder_id: str, relpath: str, local_path: str) -> Item:
         """Upload ``local_path`` to ``relpath`` under the folder, replacing any file there.
 
-        Missing folders in ``relpath`` are created.
+        Missing folders in ``relpath`` are created. Returns the uploaded item.
         """
         target = self._drive(f"/items/{folder_id}:/{quote(relpath)}")
         size = os.path.getsize(local_path)
         if size <= SIMPLE_UPLOAD_LIMIT:
             with open(local_path, "rb") as f:
-                self.request(
+                response = self.request(
                     "PUT",
                     f"{target}:/content?@microsoft.graph.conflictBehavior=replace",
                     data=f.read(),
                 )
-            return
+            return Item.from_json(response.json())
         session = self._json(
             "POST",
             f"{target}:/createUploadSession",
@@ -228,7 +237,7 @@ class Graph:
             while start < size:
                 chunk = f.read(CHUNK)
                 end = start + len(chunk) - 1
-                self.request(
+                response = self.request(
                     "PUT",
                     upload_url,
                     auth=False,
@@ -236,9 +245,10 @@ class Graph:
                     headers={"Content-Range": f"bytes {start}-{end}/{size}"},
                 )
                 start = end + 1
+        return Item.from_json(response.json())  # the last chunk's reply is the item
 
-    def upload_text(self, folder_id: str, name: str, text: str) -> None:
-        self.request(
+    def upload_text(self, folder_id: str, name: str, text: str) -> Item:
+        response = self.request(
             "PUT",
             self._drive(
                 f"/items/{folder_id}:/{quote(name)}:/content"
@@ -246,6 +256,22 @@ class Graph:
             ),
             data=text.encode(),
             headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+        return Item.from_json(response.json())
+
+    def send_mail(self, sender: str, to: str, subject: str, html: str) -> None:
+        """Send an HTML email from ``sender``'s mailbox (needs Mail.Send)."""
+        self.request(
+            "POST",
+            f"/users/{quote(sender)}/sendMail",
+            json={
+                "message": {
+                    "subject": subject,
+                    "body": {"contentType": "HTML", "content": html},
+                    "toRecipients": [{"emailAddress": {"address": to}}],
+                },
+                "saveToSentItems": False,
+            },
         )
 
     def delete(self, item_id: str) -> None:
