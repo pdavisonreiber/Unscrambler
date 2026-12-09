@@ -311,7 +311,7 @@ class Watcher:
                 f"usual, so {pages} pages per document is a best guess.</p>"
             )
         body += f'<p><a href="{_e(link)}">{_e(link_text)}</a></p>'
-        self._notify(item, f"Unscrambled: {item.name}", body)
+        self._notify(item, "Unscrambler Complete", body)
 
     def _fail(self, folder, item, mode: str, reason: str) -> None:
         self.state.record(item, mode, "error", reason)
@@ -321,7 +321,7 @@ class Watcher:
             f"<p>{_e(RETRY_HINT)}</p>"
             f'<p><a href="{_e(folder.web_url)}">Open the {_e(mode)} folder</a></p>'
         )
-        self._notify(item, f"Couldn't unscramble: {item.name}", body)
+        self._notify(item, "Unscrambler Failed", body)
 
     def _notify(self, item, subject: str, body: str) -> None:
         """Email whoever uploaded this version of the scan, if emailing is on.

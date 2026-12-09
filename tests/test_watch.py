@@ -172,7 +172,7 @@ def test_bad_scan_is_reported_once_then_recovers(setup, tmp_path):
     graph.drop("Unscrambler/split/exam.pdf", b"not a pdf")
     assert watcher.poll(NOW) == 1
     assert graph.files_under("Unscrambler/split") == ["exam.pdf"]  # nothing written beside it
-    assert graph.mail[-1][2] == "Couldn't unscramble: exam.pdf"
+    assert "couldn't process exam.pdf" in graph.mail[-1][3]
     assert "isn&#x27;t a readable PDF." in graph.mail[-1][3]
     assert "unscrambler-" not in graph.mail[-1][3]  # no temporary paths
     assert watcher.poll(NOW) == 0  # not retried until the file changes
@@ -181,7 +181,7 @@ def test_bad_scan_is_reported_once_then_recovers(setup, tmp_path):
     graph.drop("Unscrambler/split/exam.pdf", _scan(tmp_path))  # same item, new cTag
     assert watcher.poll(NOW) == 1
     assert "exam/exam_1.pdf" in graph.files_under("Unscrambler/split")
-    assert graph.mail[-1][2] == "Unscrambled: exam.pdf"
+    assert "exam.pdf has been" in graph.mail[-1][3]
 
 
 def test_new_version_replaces_old_split_outputs(setup, tmp_path):
@@ -332,7 +332,7 @@ def test_split_emails_uploader_a_link_to_the_folder(setup, tmp_path):
     assert (sender, to, subject) == (
         "notifications@example",
         "teacher@school.example",
-        "Unscrambled: Year 9.pdf",
+        "Unscrambler Complete",
     )
     assert "split into 3 files of 4 pages each" in body
     assert 'href="https://sp.example/Unscrambler/split/Year 9"' in body
@@ -352,7 +352,7 @@ def test_failure_email_gives_reason_and_folder_link(setup, tmp_path):
     graph.drop("Unscrambler/split/<bad>.pdf", b"not a pdf")
     watcher.poll(NOW)
     [(_, _, subject, body)] = graph.mail
-    assert subject == "Couldn't unscramble: <bad>.pdf"
+    assert subject == "Unscrambler Failed"
     assert "&lt;bad&gt;.pdf" in body and "<bad>" not in body
     assert "upload it again" in body
     assert 'href="https://sp.example/Unscrambler/split"' in body
@@ -396,7 +396,7 @@ def test_single_booklet_is_put_in_order(setup, tmp_path, sheets):
     output = graph.items["Unscrambler/booklet/one_output.pdf"][1]
     assert pymupdf.open(stream=output).page_count == sheets * 2  # each sheet has two halves
     body = graph.mail[-1][3]
-    assert graph.mail[-1][2] == "Unscrambled: one.pdf"
+    assert "one.pdf has been" in graph.mail[-1][3]
     assert f"single booklet (all {sheets} scanned pages)" in body
 
 
@@ -415,5 +415,5 @@ def test_single_copy_still_fails_outside_booklet_mode(setup, tmp_path):
     _pdf(str(path), ["q"] * 6, 1)
     graph.drop("Unscrambler/rearrange/one.pdf", path.read_bytes())
     watcher.poll(NOW)
-    assert graph.mail[-1][2] == "Couldn't unscramble: one.pdf"
+    assert "couldn't process one.pdf" in graph.mail[-1][3]
     assert graph.files_under("Unscrambler/rearrange") == ["one.pdf"]
