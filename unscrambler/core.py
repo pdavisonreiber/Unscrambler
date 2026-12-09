@@ -1,293 +1,333 @@
-import argparse
+"""Core unscrambling logic, built on PyMuPDF.
+
+The page-rearranging operations work purely on lightweight ``PageRef``
+descriptors -- a source page number plus an optional half ("left"/"right")
+for A3 booklet sheets. Only the final ``_build`` step touches actual PDF
+content, so the ordering logic stays easy to read and test.
+
+Booklet crops are set via the CropBox and then flattened to raster, and output
+is optimised on save (``garbage=4, deflate=True``), so no external Ghostscript
+step is required.
+"""
+
+from __future__ import annotations
+
 import os
-import datetime
-import yaml
-import subprocess
-import tempfile
-import warnings
-from pypdf import PdfReader, PdfWriter
+from concurrent.futures import ProcessPoolExecutor
 
-# Filter out the specific warning about wrong pointing objects
-warnings.filterwarnings("ignore", message=".*Ignoring wrong pointing object.*")
+import pymupdf
 
-def cropPageLeft(page):
-	width = page.mediabox.right
-	height = page.mediabox.top
-	
-	if width > height:
-		page.cropbox.lower_left = (0, 0)
-		page.cropbox.lower_right = (width/2, 0)
-		page.cropbox.upper_left = (0, height)
-		page.cropbox.upper_right = (width/2, height)
-	else:
-		page.cropbox.lower_left = (0, height/2)
-		page.cropbox.lower_right = (width, height/2)
-		page.cropbox.upper_left = (0, height)
-		page.cropbox.upper_right = (width, height)
-		
+# Cropped booklet halves are flattened to raster so the discarded half is
+# physically removed. To avoid bloating the file, each half is rendered at the
+# source's native resolution (never upsampling), capped at FLATTEN_MAX_DPI, and
+# stored as JPEG.
+FLATTEN_MAX_DPI = 300
+FLATTEN_JPEG_QUALITY = 85
 
-def cropPageRight(page):
-	width = page.mediabox.right
-	height = page.mediabox.top
-	
-	if width > height:
-		page.cropbox.lower_left = (width/2, 0)
-		page.cropbox.lower_right = (width, 0)
-		page.cropbox.upper_left = (width/2, height)
-		page.cropbox.upper_right = (width, height)
-	else:
-		page.cropbox.lower_left = (0, 0)
-		page.cropbox.lower_right = (width, 0)
-		page.cropbox.upper_left = (0, height/2)
-		page.cropbox.upper_right = (width, height/2)
-	
-	
-def splitPDF(document, pagesPerDocument):
-	numberOfPages = len(document.pages)
-	
-	if numberOfPages % pagesPerDocument != 0:
-		raise Exception("Number of pages in file not divisible by " + str(pagesPerDocument) + ".")
-		
-	writers = [PdfWriter() for _ in range(numberOfPages // pagesPerDocument)]
-	
-	for i in range(numberOfPages):
-		writers[i // pagesPerDocument].add_page(document.pages[i])
-		
-	return writers
-		
-		
-def splitA3Booklet(document1, document2, pagesPerDocument):
-	numPages = len(document1.pages)
-	
-	if numPages % pagesPerDocument != 0:
-		raise Exception(f"Number of pages not divisible by {pagesPerDocument}.")
-	
-	page = document1.pages[0]
-	width = page.mediabox.right
-	height = page.mediabox.top
-	numDocs = numPages // pagesPerDocument
-	
-	arraysOfPages1 = [[document1.pages[i] for i in range(k * pagesPerDocument, (k + 1) * pagesPerDocument)] for k in range(numDocs)]
-	arraysOfPages2 = [[document2.pages[i] for i in range(k * pagesPerDocument, (k + 1) * pagesPerDocument)] for k in range(numDocs)]
-		
-	outputWriter = PdfWriter()
-	
-	for i in range(numDocs):
-		writer = PdfWriter()
-		
-		for j in range(pagesPerDocument):
-			cropPageLeft(arraysOfPages1[i][j])
-			cropPageRight(arraysOfPages2[i][j])
-			
-			if j % 2 == 0:
-				writer.insert_page(arraysOfPages1[i][j])
-				writer.add_page(arraysOfPages2[i][j])
-			if j % 2 == 1:
-				writer.add_page(arraysOfPages1[i][j])
-				writer.insert_page(arraysOfPages2[i][j])
-			
-		for page in writer.pages:
-			outputWriter.add_page(page)
-			
-	return outputWriter
-	
-	
-def scramble(document, pagesPerDocument, split=False, doublePage=False, doublePageReversed=False):
-	numberOfPages = len(document.pages)
-	
-	if numberOfPages % pagesPerDocument != 0:
-		raise Exception("Number of pages in file not divisible by " + str(pagesPerDocument) + ".")
-	
-	if doublePageReversed:
-		writers = splitPDF(document, pagesPerDocument * 2)
-	else:
-		writers = splitPDF(document, pagesPerDocument)
-	
-	if doublePage:
-		if numberOfPages % 2 != 0:
-			raise Exception("Number of pages per document is not even.")
-	
-		outputWriters = [PdfWriter() for _ in range(pagesPerDocument // 2)]
-		
-		for writer in writers:
-			outputWriters[0].add_page(writer.pages[0])
-			outputWriters[0].add_page(writer.pages[len(writer.pages) - 1])
-			
-			for i in range(1, len(writer.pages) // 2):
-				outputWriters[i].add_page(writer.pages[2*i - 1])
-				outputWriters[i].add_page(writer.pages[2*i])
-			
-	elif doublePageReversed:
-		outputWriters = [PdfWriter() for _ in range(pagesPerDocument)]
-		
-		for i in range(pagesPerDocument):
-			outputWriters[i].add_page(writers[0].pages[2*i])
-		for writer in writers[1:]:
-			for i in range(pagesPerDocument):
-				outputWriters[i].add_page(writer.pages[2*i])
-				outputWriters[i].add_page(writer.pages[2*i + 1])
-		for i in range(pagesPerDocument):
-			outputWriters[i].add_page(writers[0].pages[2*i + 1])
-				
-	else:
-		outputWriters = [PdfWriter() for _ in range(pagesPerDocument)]
-		
-		for writer in writers:
-			for i in range(len(writer.pages)):
-				outputWriters[i].add_page(writer.pages[i])
-		
-	
-			
-	if split:
-		return outputWriters
-	else:
-		finalWriter = PdfWriter()
-	
-		for outputWriter in outputWriters:
-			for page in [outputWriter.pages[i] for i in range(len(outputWriter.pages))]:
-				finalWriter.add_page(page)
-	
-		return finalWriter
-	
-def saveDocuments(documents, directory):
-	os.makedirs(directory)
-	
-	for i, document in enumerate(documents):
-		filename = os.path.basename(directory) + f"_{i + 1}.pdf"
-		filePath = os.path.join(directory, filename)
-		
-		with open(filePath, "wb") as output:
-			document.write(output)
-	
-	
-		
-def printToPDF(input_file, output_file):
+# Rendering + JPEG-encoding each half is CPU-bound and dominates runtime, so it
+# is spread across worker processes when there are enough halves to be worth the
+# pool startup cost. (Threads do not help -- PyMuPDF holds the GIL while
+# rendering.)
+PARALLEL_THRESHOLD = 8
+MAX_WORKERS = 8
+
+
+class PageRef:
+    """A reference to a source page, optionally just one half of it."""
+
+    __slots__ = ("pno", "half")
+
+    def __init__(self, pno: int, half: str | None = None) -> None:
+        self.pno = pno
+        self.half = half  # None, "left", or "right"
+
+
+def _half_rect(rect: pymupdf.Rect, half: str) -> pymupdf.Rect:
+    """Return the clip rectangle for the requested half of ``rect``.
+
+    For landscape pages "left"/"right" are the left/right halves; for portrait
+    pages they are the top/bottom halves (matching A3-booklet imposition).
+    PyMuPDF uses a top-left origin, so the top half is the lower y range.
     """
-    Optimizes a PDF using Ghostscript to reduce file size and remove content outside cropbox.
+    if rect.width > rect.height:
+        mid = rect.x0 + rect.width / 2
+        if half == "left":
+            return pymupdf.Rect(rect.x0, rect.y0, mid, rect.y1)
+        return pymupdf.Rect(mid, rect.y0, rect.x1, rect.y1)
+    else:
+        mid = rect.y0 + rect.height / 2
+        if half == "left":  # top half
+            return pymupdf.Rect(rect.x0, rect.y0, rect.x1, mid)
+        return pymupdf.Rect(rect.x0, mid, rect.x1, rect.y1)  # bottom half
+
+
+def _chunks(refs: list[PageRef], size: int) -> list[list[PageRef]]:
+    """Split ``refs`` into consecutive lists of length ``size``."""
+    return [refs[i : i + size] for i in range(0, len(refs), size)]
+
+
+def _source_dpi(page: pymupdf.Page, cap: int) -> int:
+    """Estimate the resolution of the densest raster image on ``page``.
+
+    Returns an integer dpi, never above ``cap``. Pages with no images (vector
+    content) fall back to ``cap``. The estimate is area-based, so it does not
+    depend on the page's rotation.
     """
+    area_in = (page.rect.width / 72.0) * (page.rect.height / 72.0)
+    if area_in <= 0:
+        return cap
+    best = 0.0
+    for img in page.get_images():
+        width_px, height_px = img[2], img[3]
+        if width_px and height_px:
+            best = max(best, (width_px * height_px / area_in) ** 0.5)
+    return min(int(round(best)), cap) if best else cap
+
+
+def split_pages(num_pages: int, pages_per_document: int) -> list[list[PageRef]]:
+    """Split a sequence of whole pages into documents of ``pages_per_document``."""
+    if num_pages % pages_per_document != 0:
+        raise ValueError(f"Number of pages in file not divisible by {pages_per_document}.")
+    return _chunks([PageRef(i) for i in range(num_pages)], pages_per_document)
+
+
+def booklet_pages(num_sheets: int, pages_per_document: int) -> list[PageRef]:
+    """Unscramble an A3 booklet into a flat, correctly ordered page list.
+
+    Each landscape sheet contributes two output pages (its left and right
+    halves), reconstructing reading order from the booklet imposition. The
+    result has ``num_sheets * 2`` pages.
+    """
+    if num_sheets % pages_per_document != 0:
+        raise ValueError(f"Number of pages not divisible by {pages_per_document}.")
+
+    flat: list[PageRef] = []
+    for chunk in _chunks([PageRef(i) for i in range(num_sheets)], pages_per_document):
+        ordered: list[PageRef] = []
+        for j, ref in enumerate(chunk):
+            left = PageRef(ref.pno, "left")
+            right = PageRef(ref.pno, "right")
+            if j % 2 == 0:
+                ordered.insert(0, left)
+                ordered.append(right)
+            else:
+                ordered.append(left)
+                ordered.insert(0, right)
+        flat.extend(ordered)
+    return flat
+
+
+def scramble(
+    refs: list[PageRef],
+    pages_per_document: int,
+    split: bool = False,
+    double_page: bool = False,
+    double_page_reversed: bool = False,
+) -> list[list[PageRef]]:
+    """Collate ``refs`` into ``pages_per_document`` output documents.
+
+    Returns a list of documents, each a list of ``PageRef``. When ``split`` is
+    False the documents are concatenated into a single one.
+    """
+    if len(refs) % pages_per_document != 0:
+        raise ValueError(f"Number of pages in file not divisible by {pages_per_document}.")
+
+    if double_page_reversed:
+        chunks = _chunks(refs, pages_per_document * 2)
+    else:
+        chunks = _chunks(refs, pages_per_document)
+
+    if double_page:
+        if pages_per_document % 2 != 0:
+            raise ValueError("Number of pages per document must be even for --double-page.")
+
+        outputs: list[list[PageRef]] = [[] for _ in range(pages_per_document // 2)]
+        for w in chunks:
+            outputs[0].append(w[0])
+            outputs[0].append(w[-1])
+            for i in range(1, pages_per_document // 2):
+                outputs[i].append(w[2 * i - 1])
+                outputs[i].append(w[2 * i])
+
+    elif double_page_reversed:
+        outputs = [[] for _ in range(pages_per_document)]
+        first = chunks[0]
+        for i in range(pages_per_document):
+            outputs[i].append(first[2 * i])
+        for w in chunks[1:]:
+            for i in range(pages_per_document):
+                outputs[i].append(w[2 * i])
+                outputs[i].append(w[2 * i + 1])
+        for i in range(pages_per_document):
+            outputs[i].append(first[2 * i + 1])
+
+    else:
+        outputs = [[] for _ in range(pages_per_document)]
+        for w in chunks:
+            for i in range(pages_per_document):
+                outputs[i].append(w[i])
+
+    if split:
+        return outputs
+    return [[ref for out in outputs for ref in out]]
+
+
+def _flatten_half(page: pymupdf.Page, half: str) -> tuple[bytes, float, float]:
+    """Crop ``page`` to one visible half and flatten it to a JPEG.
+
+    ``_half_rect`` works in the page's *visible* coordinate system, so the
+    rectangle is mapped back through the page's de-rotation matrix into
+    unrotated (MediaBox) coordinates -- this keeps cropping correct for pages
+    that carry a ``/Rotate`` flag, as scanned booklets commonly do. The off-crop
+    half is physically removed (not just hidden) because the result is raster.
+
+    Returns the JPEG bytes and the target page size in points.
+    """
+    # A booklet sheet is used twice (left and right); reset to the full page
+    # first so page.rect reflects the whole sheet, not a prior crop.
+    page.set_cropbox(page.mediabox)
+    dpi = _source_dpi(page, FLATTEN_MAX_DPI)  # measure before cropping
+    box = _half_rect(page.rect, half)  # visible half
+    box.transform(page.derotation_matrix)  # -> unrotated MediaBox coords
+    box.normalize()
+    box.intersect(page.mediabox)  # guard against float drift
+    page.set_cropbox(box)
+    pix = page.get_pixmap(dpi=dpi)
+    return pix.tobytes("jpeg", jpg_quality=FLATTEN_JPEG_QUALITY), page.rect.width, page.rect.height
+
+
+# --- worker-process state for parallel flattening -----------------------
+
+_WORKER_DOC: pymupdf.Document | None = None
+
+
+def _worker_init(path: str) -> None:
+    global _WORKER_DOC
+    _WORKER_DOC = pymupdf.open(path)
+
+
+def _worker_flatten(task: tuple[int, str]) -> tuple[bytes, float, float]:
+    pno, half = task
+    return _flatten_half(_WORKER_DOC[pno], half)
+
+
+def _render_halves(src: pymupdf.Document, refs: list[PageRef], filename: str | None) -> dict:
+    """Pre-render every half-page reference, in parallel when worthwhile.
+
+    Returns a mapping of ``refs`` index -> (jpeg_bytes, width, height).
+    """
+    positions = [i for i, r in enumerate(refs) if r.half is not None]
+    if not positions:
+        return {}
+
+    if filename and len(positions) >= PARALLEL_THRESHOLD:
+        tasks = [(refs[i].pno, refs[i].half) for i in positions]
+        workers = min(len(tasks), os.cpu_count() or 1, MAX_WORKERS)
+        try:
+            with ProcessPoolExecutor(
+                max_workers=workers, initializer=_worker_init, initargs=(filename,)
+            ) as pool:
+                results = pool.map(_worker_flatten, tasks, chunksize=2)
+                return dict(zip(positions, results))
+        except Exception:
+            pass  # fall back to serial rendering below
+
+    return {i: _flatten_half(src[refs[i].pno], refs[i].half) for i in positions}
+
+
+def _build(
+    src: pymupdf.Document, refs: list[PageRef], filename: str | None = None
+) -> pymupdf.Document:
+    """Build a new PyMuPDF document from a list of ``PageRef``.
+
+    Whole pages are copied losslessly. Half-page references are cropped and
+    flattened to raster (see ``_flatten_half``); that rendering is the slow part
+    and is parallelised across processes via ``_render_halves``.
+    """
+    rendered = _render_halves(src, refs, filename)
+    out = pymupdf.open()
+    for i, ref in enumerate(refs):
+        if ref.half is None:
+            out.insert_pdf(src, from_page=ref.pno, to_page=ref.pno)
+        else:
+            data, width, height = rendered[i]
+            new_page = out.new_page(width=width, height=height)
+            new_page.insert_image(new_page.rect, stream=data)
+    return out
+
+
+def _save(out: pymupdf.Document, path: str) -> str:
+    out.save(path, garbage=4, deflate=True)
+    out.close()
+    return path
+
+
+def unscramble(
+    filename: str,
+    pages_per_document: int,
+    is_booklet: bool,
+    split: bool,
+    rearrange: bool,
+    double_page: bool,
+    double_page_reversed: bool,
+) -> list[str]:
+    """Unscramble ``filename`` according to the selected options.
+
+    Returns the list of paths written.
+    """
+    if not (rearrange or split or is_booklet):
+        raise ValueError("You must select at least one option: -r, -s, or -b.")
+    if double_page and double_page_reversed:
+        raise ValueError(
+            "The --double-page and --double-page-reversed options cannot both be selected."
+        )
+
+    src = pymupdf.open(filename)
     try:
-        # Use Ghostscript to optimize the PDF
-        subprocess.run([
-            'gs',
-            '-sDEVICE=pdfwrite',
-            '-dCompatibilityLevel=1.4',
-            '-dPDFSETTINGS=/printer',  # High quality but with optimization
-            '-dNOPAUSE',
-            '-dQUIET',
-            '-dBATCH',
-            '-dAutoRotatePages=/None',
-            '-sOutputFile=' + output_file,
-            input_file
-        ], check=True)
-    except subprocess.CalledProcessError as e:
-        raise Exception(f"Failed to optimize PDF: {str(e)}")
-    except Exception as e:
-        raise e
+        base = os.path.splitext(filename)[0]
 
-def unscramble(filename, pagesPerDocument, isBooklet, split, rearrange, doublePage, doublePageReversed):
-	pdf1 = open(filename, "rb")
-	pdf2 = open(filename, "rb")
-	try:
-		document = PdfReader(pdf1)
-		document2 = PdfReader(pdf2)
-		
-		directory = os.path.splitext(filename)[0]
-		
-		if rearrange:
-			if isBooklet:
-				document = splitA3Booklet(document, document2, pagesPerDocument)
-				pagesPerDocument *= 2
-			
-			if split:
-				documents = scramble(document, pagesPerDocument, split=True, doublePageReversed=doublePageReversed)
-				saveDocuments(documents, directory)
-				# Print each document to PDF
-				for i, doc in enumerate(documents):
-					temp_input = f"{directory}/temp_{i}.pdf"
-					with open(temp_input, "wb") as f:
-						doc.write(f)
-					printToPDF(temp_input, f"{directory}/document_{i+1}.pdf")
-					os.unlink(temp_input)
-			else:
-				if doublePage and doublePageReversed:
-					raise Exception("The -d and -dr options cannot both be selected.")
-				elif doublePage:
-					document = scramble(document, pagesPerDocument, doublePage=doublePage)
-				elif doublePageReversed:
-					document = scramble(document, pagesPerDocument, doublePageReversed=doublePageReversed)
-				else:
-					document = scramble(document, pagesPerDocument)
-				
-				# Save to temporary file and print to PDF
-				temp_input = f"{directory}_temp.pdf"
-				with open(temp_input, "wb") as f:
-					document.write(f)
-				printToPDF(temp_input, f"{directory}_output.pdf")
-				os.unlink(temp_input)
-				
-		elif isBooklet:
-			document = splitA3Booklet(document, document2, pagesPerDocument)
-			pagesPerDocument *= 2
-			
-			if split:
-				documents = splitPDF(document, pagesPerDocument)
-				saveDocuments(documents, directory)
-				# Print each document to PDF
-				for i, doc in enumerate(documents):
-					temp_input = f"{directory}/temp_{i}.pdf"
-					with open(temp_input, "wb") as f:
-						doc.write(f)
-					printToPDF(temp_input, f"{directory}/document_{i+1}.pdf")
-					os.unlink(temp_input)
-			else:
-				# Save to temporary file and print to PDF
-				temp_input = f"{directory}_temp.pdf"
-				with open(temp_input, "wb") as f:
-					document.write(f)
-				printToPDF(temp_input, f"{directory}_output.pdf")
-				os.unlink(temp_input)
-					
-		elif split:
-			documents = splitPDF(document, pagesPerDocument)
-			saveDocuments(documents, directory)
-			# Print each document to PDF
-			for i, doc in enumerate(documents):
-				temp_input = f"{directory}/temp_{i}.pdf"
-				with open(temp_input, "wb") as f:
-					doc.write(f)
-				printToPDF(temp_input, f"{directory}/document_{i+1}.pdf")
-				os.unlink(temp_input)
-		else:
-			raise Exception("You must select at least one option: -r, -s, or -b.")
-	finally:
-		pdf1.close()
-		pdf2.close()
+        if is_booklet:
+            refs = booklet_pages(src.page_count, pages_per_document)
+            pages_per_document *= 2
+        else:
+            refs = [PageRef(i) for i in range(src.page_count)]
 
-def main():
-	parser = argparse.ArgumentParser()
-	parser.add_argument("filename")
-	parser.add_argument("numpages", type=int, help="The number of pages per document", nargs="?")
-	parser.add_argument("-b", "--booklet", action="store_true", help="Use this option if the original is an A3 booklet. Source PDF is expected to be in landscape with the middle pages coming first.")
-	parser.add_argument("-s", "--split", action="store_true", help="Use this option if you would like the output to be split into multiple files.")
-	parser.add_argument("-r", "--rearrange", action="store_true", help="Use this option to rearrange the pages.")
-	parser.add_argument("-d", "--doublePage", action="store_true", help="Use this option to rearrange pages so that double pages stay together. This assumes there is a front and back cover.")
-	parser.add_argument("-D", "--doublePageReversed", action="store_true", help="Use this option when unscrambling a document for which the -d option was used.")
-	parser.add_argument("-y", "--parseYAML", help="Use when options are being parsed from a YAML file.")
+        if rearrange:
+            if split:
+                docs = scramble(
+                    refs,
+                    pages_per_document,
+                    split=True,
+                    double_page_reversed=double_page_reversed,
+                )
+            else:
+                docs = scramble(
+                    refs,
+                    pages_per_document,
+                    double_page=double_page,
+                    double_page_reversed=double_page_reversed,
+                )
+        elif split:
+            if len(refs) % pages_per_document != 0:
+                raise ValueError(f"Number of pages in file not divisible by {pages_per_document}.")
+            docs = _chunks(refs, pages_per_document)
+        else:  # booklet only
+            docs = [refs]
 
-	args = parser.parse_args()
-	
-	if args.parseYAML:
-		with open(args.parseYAML, "r") as yamlFile:
-			options = yaml.safe_load(yamlFile.read())
-			numpages = options["number_of_pages"]
-			booklet = options["booklet"]
-			split = options["split"]
-			rearrange = options["rearrange"]
-			doublePage = options["double_page"]
-			doublePageReversed = options["reverse_double_page"]
-		unscramble(args.filename, numpages, booklet, split, rearrange, doublePage, doublePageReversed)
-	else:
-		unscramble(args.filename, args.numpages, args.booklet, args.split, args.rearrange, args.doublePage, args.doublePageReversed)
-
-if __name__ == "__main__":
-    main()
+        written: list[str] = []
+        if split:
+            directory = base
+            os.makedirs(directory, exist_ok=True)
+            name = os.path.basename(directory)
+            for i, doc_refs in enumerate(docs):
+                written.append(
+                    _save(
+                        _build(src, doc_refs, filename),
+                        os.path.join(directory, f"{name}_{i + 1}.pdf"),
+                    )
+                )
+        else:
+            written.append(_save(_build(src, docs[0], filename), f"{base}_output.pdf"))
+        return written
+    finally:
+        src.close()

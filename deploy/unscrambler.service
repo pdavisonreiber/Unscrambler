@@ -1,0 +1,49 @@
+[Unit]
+Description=Unscrambler: unscramble scans dropped into a SharePoint folder
+Documentation=https://github.com/pdavisonreiber/Unscrambler
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/unscrambler/venv/bin/unscrambler watch
+Environment=PYTHONUNBUFFERED=1
+
+# A throwaway user, created by systemd for each run. The private key stays
+# root-only on disk; systemd hands this run a copy only it can read.
+DynamicUser=yes
+LoadCredential=graph.key:/etc/unscrambler/graph.key.pem
+StateDirectory=unscrambler
+StateDirectoryMode=0700
+
+# Retry network and sign-in failures, but not a bad config (exit 78).
+Restart=on-failure
+RestartSec=60
+RestartPreventExitStatus=78
+
+# OCR is a background job: let anything interactive go first.
+Nice=10
+IOSchedulingClass=idle
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

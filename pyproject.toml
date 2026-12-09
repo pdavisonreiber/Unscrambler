@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unscrambler"
+dynamic = ["version"]
+description = "A tool for unscrambling PDF documents"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Peter Davison-Reiber", email = "peter@davisonreiber.com" },
+]
+dependencies = [
+    "numpy>=1.21",
+    "PyMuPDF>=1.24.0",
+    "pyyaml>=6.0",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+
+[project.optional-dependencies]
+watch = [
+    "msal>=1.24",
+    "requests>=2.28",
+    "tomli>=2.0; python_version < '3.11'",
+]
+dev = [
+    "unscrambler[watch]",
+    "pytest>=7.0",
+    "ruff>=0.5",
+]
+
+[project.urls]
+Homepage = "https://github.com/pdr/Unscrambler"
+
+[project.scripts]
+unscrambler = "unscrambler.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "unscrambler.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["unscrambler*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
